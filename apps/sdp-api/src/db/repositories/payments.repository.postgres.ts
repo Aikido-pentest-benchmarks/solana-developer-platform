@@ -1,0 +1,771 @@
+import { tokenFilterAliases } from "@sdp/types";
+import type { DatabaseExecutor } from "@/db";
+import { assertTenantClaim, type TenantScope, TenantScopeViolationError } from "@/lib/tenant-scope";
+import type {
+  CreatePaymentTransferInput,
+  ListTransfersByStatusInput,
+  ListTransfersInput,
+  ListTransfersResult,
+  PaymentsRepository,
+  PaymentTransferRow,
+  PaymentWalletPolicyRow,
+  UpdatePaymentTransferInput,
+  UpsertPaymentWalletPolicyInput,
+} from "./payments.repository";
+import { generatePaymentTransferId } from "./payments.repository";
+
+function buildInClause(length: number): string {
+  return Array.from({ length }, () => "?").join(", ");
+}
+
+function escapeLikePattern(value: string): string {
+  return value.replace(/[\\%_]/g, "\\$&");
+}
+
+function paymentTransferSearchExpression(alias: string): string {
+  return `(
+    ${alias}.id || ' ' ||
+    COALESCE(${alias}.signature, '') || ' ' ||
+    COALESCE(${alias}.provider_reference, '') || ' ' ||
+    COALESCE(${alias}.source_address, '') || ' ' ||
+    COALESCE(${alias}.destination_address, '') || ' ' ||
+    COALESCE(${alias}.memo, '') || ' ' ||
+    COALESCE(${alias}.counterparty_id, '')
+  )`;
+}
+
+function buildTransferListWhere(params: ListTransfersInput): {
+  whereClause: string;
+  values: unknown[];
+} {
+  const clauses = ["pt.organization_id = ?"];
+  const values: unknown[] = [params.organizationId];
+  const addEquals = (column: string, value: unknown) => {
+    if (value === undefined) return;
+    clauses.push(`${column} = ?`);
+    values.push(value);
+  };
+  const addIn = (column: string, entries: readonly unknown[] | undefined) => {
+    if (!entries?.length) return;
+    clauses.push(`${column} IN (${buildInClause(entries.length)})`);
+    values.push(...entries);
+  };
+
+  addEquals("pt.project_id", params.projectId ?? undefined);
+  addEquals("pt.wallet_id", params.walletId);
+  addIn("pt.wallet_id", params.walletIds);
+  addEquals("pt.counterparty_id", params.counterpartyId);
+
+  if (params.walletAddress) {
+    clauses.push("(pt.source_address = ? OR pt.destination_address = ?)");
+    values.push(params.walletAddress, params.walletAddress);
+  }
+
+  if (params.search) {
+    const searchPattern = `%${escapeLikePattern(params.search)}%`;
+    const transferScope = ["search_pt.organization_id = ?"];
+    const counterpartyScope = ["search_c.organization_id = ?"];
+    const transferScopeValues: unknown[] = [params.organizationId];
+    const counterpartyScopeValues: unknown[] = [params.organizationId];
+
+    if (params.projectId) {
+      transferScope.push("search_pt.project_id = ?");
+      counterpartyScope.push("search_c.project_id = ?");
+      transferScopeValues.push(params.projectId);
+      counterpartyScopeValues.push(params.projectId);
+    }
+
+    clauses.push(
+      `pt.id IN (
+         SELECT search_pt.id
+         FROM payment_transfers search_pt
+         WHERE ${transferScope.join(" AND ")}
+           AND ${paymentTransferSearchExpression("search_pt")} ILIKE ? ESCAPE '\\'
+         UNION
+         SELECT named_pt.id
+         FROM counterparties search_c
+         JOIN payment_transfers named_pt
+           ON named_pt.counterparty_id = search_c.id
+          AND named_pt.organization_id = search_c.organization_id
+          AND named_pt.project_id IS NOT DISTINCT FROM search_c.project_id
+         WHERE ${counterpartyScope.join(" AND ")}
+           AND search_c.display_name ILIKE ? ESCAPE '\\'
+       )`
+    );
+    values.push(...transferScopeValues, searchPattern, ...counterpartyScopeValues, searchPattern);
+  }
+
+  // `pt.token` is not written consistently — the same asset appears as a mint on
+  // some rows and as a bare symbol on others, including within one transfer type.
+  // Matching a single form silently dropped every row written the other way, so a
+  // filter for SOL missed its mint rows and vice versa.
+  //
+  // A blank token is treated as no filter at all. The query schema takes `token`
+  // as a bare optional string with no trim, so a whitespace-only value arrives
+  // truthy; matching it literally is what the previous exact-match did, and it
+  // returned zero rows for what is really an absent filter. Trimming here makes
+  // that deliberate instead of a side effect of the alias list coming back empty.
+  const tokenFilter = params.token?.trim();
+  addIn("pt.token", tokenFilter ? tokenFilterAliases(tokenFilter) : undefined);
+  addEquals("pt.direction", params.direction);
+  addIn("pt.status", params.statuses);
+  addIn("pt.type", params.types);
+  addEquals("pt.provider", params.provider);
+  addEquals("pt.provider_reference", params.providerReference);
+
+  if (params.createdAtFrom) {
+    clauses.push("pt.created_at >= ?");
+    values.push(params.createdAtFrom);
+  }
+  if (params.createdAtTo) {
+    clauses.push("pt.created_at <= ?");
+    values.push(params.createdAtTo);
+  }
+
+  return { whereClause: clauses.join(" AND "), values };
+}
+
+function mapTransferRow(row: Record<string, unknown>): PaymentTransferRow {
+  return {
+    id: row.id as string,
+    organization_id: row.organization_id as string,
+    project_id: (row.project_id as string | null | undefined) ?? null,
+    wallet_id: row.wallet_id as string,
+    counterparty_id: row.counterparty_id as string | null,
+    counterparty_display_name: row.counterparty_display_name as string | null | undefined,
+    source_address: row.source_address as string | null,
+    destination_address: row.destination_address as string | null,
+    token: row.token as string,
+    amount: row.amount as string | null,
+    memo: (row.memo as string | null | undefined) ?? null,
+    type: row.type as PaymentTransferRow["type"],
+    direction: row.direction as PaymentTransferRow["direction"],
+    status: row.status as PaymentTransferRow["status"],
+    provider: row.provider as PaymentTransferRow["provider"],
+    provider_reference: row.provider_reference as string | null,
+    delivery_mode: row.delivery_mode as PaymentTransferRow["delivery_mode"],
+    fiat_currency: row.fiat_currency as string | null,
+    fiat_amount: row.fiat_amount as string | null,
+    ramps_memo: row.ramps_memo as Record<string, string>,
+    provider_data: row.provider_data as Record<string, unknown>,
+    signature: (row.signature as string | null | undefined) ?? null,
+    serialized_tx: (row.serialized_tx as string | null | undefined) ?? null,
+    slot: (row.slot as number | null | undefined) ?? null,
+    block_time: (row.block_time as string | null | undefined) ?? null,
+    fee: (row.fee as number | null | undefined) ?? null,
+    error: (row.error as string | null | undefined) ?? null,
+    initiated_by_key_id: (row.initiated_by_key_id as string | null | undefined) ?? null,
+    idempotency_key: (row.idempotency_key as string | null | undefined) ?? null,
+    idempotency_fingerprint: (row.idempotency_fingerprint as string | null | undefined) ?? null,
+    created_at: row.created_at as string,
+    updated_at: row.updated_at as string,
+  };
+}
+
+function mapPolicyRow(row: Record<string, unknown>): PaymentWalletPolicyRow {
+  return {
+    id: row.id as string,
+    custody_wallet_id: row.custody_wallet_id as string,
+    policy_type: row.policy_type as string,
+    policy: row.policy as string,
+    created_at: row.created_at as string,
+    updated_at: row.updated_at as string,
+  };
+}
+
+function buildTransferScopeWhere(params: {
+  organizationId: string;
+  projectId: string | null;
+  includeAllOrganizationProjects?: boolean;
+  tableAlias?: string;
+  extraClauses?: string[];
+  extraValues?: unknown[];
+}) {
+  const prefix = params.tableAlias ? `${params.tableAlias}.` : "";
+  const clauses = [`${prefix}organization_id = ?`];
+  const values: unknown[] = [params.organizationId];
+
+  if (!params.includeAllOrganizationProjects) {
+    clauses.push(`${prefix}project_id IS NOT DISTINCT FROM ?`);
+    values.push(params.projectId);
+  }
+
+  if (params.extraClauses?.length) {
+    clauses.push(...params.extraClauses);
+  }
+
+  if (params.extraValues?.length) {
+    values.push(...params.extraValues);
+  }
+
+  return {
+    where: clauses.join(" AND "),
+    values,
+  };
+}
+
+async function getWalletPoliciesInternal(
+  db: DatabaseExecutor,
+  custodyWalletId: string
+): Promise<PaymentWalletPolicyRow[]> {
+  const rows = await db
+    .prepare(
+      `SELECT *
+       FROM payment_wallet_policies
+       WHERE custody_wallet_id = ?
+       ORDER BY created_at ASC`
+    )
+    .bind(custodyWalletId)
+    .all<Record<string, unknown>>();
+
+  return rows.results.map(mapPolicyRow);
+}
+
+export function createPostgresPaymentsRepository(
+  db: DatabaseExecutor,
+  tenantScope?: TenantScope
+): PaymentsRepository {
+  const canAccessAllOrganizationProjects = tenantScope?.projectId === null;
+  const assertScope = (claim: { organizationId: string; projectId: string | null }) => {
+    if (tenantScope) {
+      assertTenantClaim(tenantScope, claim, "PaymentsRepository");
+    }
+  };
+  const ownsCustodyWallet = async (
+    custodyWalletId: string,
+    access: "read" | "write"
+  ): Promise<boolean> => {
+    if (!tenantScope) return true;
+    const projectClause =
+      tenantScope.projectId === null
+        ? ""
+        : access === "read"
+          ? "AND (cc.project_id = ? OR cc.project_id IS NULL)"
+          : "AND cc.project_id = ?";
+    const projectValues = tenantScope.projectId === null ? [] : [tenantScope.projectId];
+    const row = await db
+      .prepare(
+        `SELECT cw.id
+         FROM custody_wallets cw
+         JOIN custody_configs cc ON cc.id = cw.custody_config_id
+         WHERE cw.id = ?
+           AND cc.organization_id = ?
+           ${projectClause}`
+      )
+      .bind(custodyWalletId, tenantScope.organizationId, ...projectValues)
+      .first<{ id: string }>();
+    return row !== null;
+  };
+
+  return {
+    async createTransfer(input: CreatePaymentTransferInput) {
+      assertScope(input);
+      const row = await db
+        .prepare(
+          `INSERT INTO payment_transfers (
+             id,
+             organization_id,
+             project_id,
+             wallet_id,
+             counterparty_id,
+             source_address,
+             destination_address,
+             token,
+             amount,
+             memo,
+             type,
+             direction,
+             status,
+             provider,
+             provider_reference,
+             delivery_mode,
+             fiat_currency,
+             fiat_amount,
+             ramps_memo,
+             provider_data,
+             serialized_tx,
+             signature,
+             slot,
+             initiated_by_key_id,
+             idempotency_key,
+             idempotency_fingerprint,
+             created_at,
+             updated_at
+           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?::jsonb, ?::jsonb, ?, ?, ?, ?, ?, ?, sdp_iso_now(), sdp_iso_now())
+           RETURNING *`
+        )
+        .bind(
+          generatePaymentTransferId(),
+          input.organizationId,
+          input.projectId,
+          input.walletId,
+          input.counterpartyId,
+          input.sourceAddress,
+          input.destinationAddress,
+          input.token,
+          input.amount,
+          input.memo,
+          input.type,
+          input.direction,
+          input.status,
+          input.provider,
+          input.providerReference,
+          input.deliveryMode,
+          input.fiatCurrency,
+          input.fiatAmount,
+          JSON.stringify(input.rampsMemo === undefined ? {} : input.rampsMemo),
+          JSON.stringify(input.providerData),
+          input.serializedTx,
+          input.signature,
+          input.slot,
+          input.initiatedByKeyId,
+          input.idempotencyKey ?? null,
+          input.idempotencyFingerprint ?? null
+        )
+        .first<Record<string, unknown>>();
+
+      return row ? mapTransferRow(row) : null;
+    },
+
+    async findTransferByIdempotency({ organizationId, projectId, idempotencyKey }) {
+      assertScope({ organizationId, projectId });
+      const row = await db
+        .prepare(
+          `SELECT * FROM payment_transfers
+           WHERE organization_id = ?
+             AND COALESCE(project_id, '') = COALESCE(?, '')
+             AND idempotency_key = ?`
+        )
+        .bind(organizationId, projectId, idempotencyKey)
+        .first<Record<string, unknown>>();
+
+      return row ? mapTransferRow(row) : null;
+    },
+
+    async updateTransfer(input: UpdatePaymentTransferInput) {
+      if (tenantScope) {
+        if (input.organizationId !== undefined) {
+          assertTenantClaim(
+            tenantScope,
+            {
+              organizationId: input.organizationId,
+              projectId: input.projectId ?? tenantScope.projectId,
+            },
+            "PaymentsRepository"
+          );
+        }
+        input = {
+          ...input,
+          organizationId: tenantScope.organizationId,
+          projectId: canAccessAllOrganizationProjects ? undefined : tenantScope.projectId,
+        };
+      }
+      const clauses = ["id = ?"];
+      const values: unknown[] = [input.transferId];
+
+      if (input.organizationId) {
+        clauses.push("organization_id = ?");
+        values.push(input.organizationId);
+      }
+      if (input.projectId !== undefined) {
+        clauses.push("project_id IS NOT DISTINCT FROM ?");
+        values.push(input.projectId);
+      }
+      if (input.expectedStatus !== undefined) {
+        clauses.push("status = ?");
+        values.push(input.expectedStatus);
+      }
+
+      const row = await db
+        .prepare(
+          `UPDATE payment_transfers
+           SET status = COALESCE(?, status),
+               signature = CASE WHEN ?::boolean THEN ? ELSE signature END,
+               serialized_tx = CASE WHEN ?::boolean THEN ? ELSE serialized_tx END,
+               slot = CASE WHEN ?::boolean THEN ? ELSE slot END,
+               block_time = CASE WHEN ?::boolean THEN ? ELSE block_time END,
+               fee = CASE WHEN ?::boolean THEN ? ELSE fee END,
+               amount = CASE WHEN ?::boolean THEN ? ELSE amount END,
+               fiat_amount = CASE WHEN ?::boolean THEN ? ELSE fiat_amount END,
+               provider_reference = CASE WHEN ?::boolean THEN ? ELSE provider_reference END,
+               delivery_mode = CASE WHEN ?::boolean THEN ? ELSE delivery_mode END,
+               provider_data = CASE WHEN ?::boolean THEN provider_data || ?::jsonb ELSE provider_data END,
+               error = CASE WHEN ?::boolean THEN ? ELSE error END,
+               updated_at = ?
+           WHERE ${clauses.join(" AND ")}
+           RETURNING *`
+        )
+        .bind(
+          input.status ?? null,
+          input.signature !== undefined,
+          input.signature ?? null,
+          input.serializedTx !== undefined,
+          input.serializedTx ?? null,
+          input.slot !== undefined,
+          input.slot ?? null,
+          input.blockTime !== undefined,
+          input.blockTime ?? null,
+          input.fee !== undefined,
+          input.fee ?? null,
+          input.amount !== undefined,
+          input.amount ?? null,
+          input.fiatAmount !== undefined,
+          input.fiatAmount ?? null,
+          input.providerReference !== undefined,
+          input.providerReference ?? null,
+          input.deliveryMode !== undefined,
+          input.deliveryMode ?? null,
+          input.providerData !== undefined,
+          JSON.stringify(input.providerData ?? {}),
+          input.error !== undefined,
+          input.error ?? null,
+          input.updatedAt,
+          ...values
+        )
+        .first<Record<string, unknown>>();
+
+      return row ? mapTransferRow(row) : null;
+    },
+
+    async updateTransferStatusGuarded(input) {
+      assertScope(input);
+      const scope = buildTransferScopeWhere({
+        organizationId: input.organizationId,
+        projectId: input.projectId,
+        includeAllOrganizationProjects: canAccessAllOrganizationProjects,
+        extraClauses: ["id = ?", "status = ANY(?)"],
+        extraValues: [input.transferId, [...input.fromStatuses]],
+      });
+
+      const assignments = ["status = ?", "updated_at = ?"];
+      const assignmentValues: unknown[] = [input.toStatus, input.updatedAt];
+      if (input.amount !== undefined) {
+        assignments.push("amount = ?");
+        assignmentValues.push(input.amount);
+      }
+      if (input.fiatAmount !== undefined) {
+        assignments.push("fiat_amount = ?");
+        assignmentValues.push(input.fiatAmount);
+      }
+      if (input.providerData !== undefined) {
+        assignments.push("provider_data = provider_data || ?::jsonb");
+        assignmentValues.push(JSON.stringify(input.providerData));
+      }
+      if (input.error !== undefined) {
+        assignments.push("error = ?");
+        assignmentValues.push(input.error);
+      }
+      const row = await db
+        .prepare(
+          `UPDATE payment_transfers
+           SET ${assignments.join(", ")}
+           WHERE ${scope.where}
+           RETURNING *`
+        )
+        .bind(...assignmentValues, ...scope.values)
+        .first<Record<string, unknown>>();
+
+      return row ? mapTransferRow(row) : null;
+    },
+
+    async getTransferById(params) {
+      assertScope(params);
+      const scope = buildTransferScopeWhere({
+        organizationId: params.organizationId,
+        projectId: params.projectId,
+        includeAllOrganizationProjects: canAccessAllOrganizationProjects,
+        extraClauses: ["id = ?"],
+        extraValues: [params.transferId],
+      });
+
+      const row = await db
+        .prepare(`SELECT * FROM payment_transfers WHERE ${scope.where}`)
+        .bind(...scope.values)
+        .first<Record<string, unknown>>();
+
+      return row ? mapTransferRow(row) : null;
+    },
+
+    async getTransferBySignature(params) {
+      assertScope(params);
+      const scope = buildTransferScopeWhere({
+        organizationId: params.organizationId,
+        projectId: params.projectId,
+        includeAllOrganizationProjects: canAccessAllOrganizationProjects,
+        extraClauses: ["signature = ?"],
+        extraValues: [params.signature],
+      });
+
+      const row = await db
+        .prepare(`SELECT * FROM payment_transfers WHERE ${scope.where}`)
+        .bind(...scope.values)
+        .first<Record<string, unknown>>();
+
+      return row ? mapTransferRow(row) : null;
+    },
+
+    async listTransfersByIds(params) {
+      assertScope(params);
+      if (params.transferIds.length === 0) {
+        return [];
+      }
+
+      const scope = buildTransferScopeWhere({
+        organizationId: params.organizationId,
+        projectId: params.projectId,
+        includeAllOrganizationProjects: canAccessAllOrganizationProjects,
+        extraClauses: ["id = ANY(?)"],
+        extraValues: [params.transferIds],
+      });
+
+      const rows = await db
+        .prepare(`SELECT * FROM payment_transfers WHERE ${scope.where}`)
+        .bind(...scope.values)
+        .all<Record<string, unknown>>();
+
+      return rows.results.map(mapTransferRow);
+    },
+
+    async getTransferByProviderReference(params) {
+      if (tenantScope && params.organizationId !== undefined) {
+        assertScope({
+          organizationId: params.organizationId,
+          projectId: params.projectId,
+        });
+      }
+      const effectiveOrganizationId = tenantScope?.organizationId ?? params.organizationId;
+      const effectiveProjectId = tenantScope?.projectId ?? params.projectId;
+      const scope = effectiveOrganizationId
+        ? buildTransferScopeWhere({
+            organizationId: effectiveOrganizationId,
+            projectId: effectiveProjectId ?? null,
+            includeAllOrganizationProjects: canAccessAllOrganizationProjects,
+            extraClauses: ["provider = ?", "provider_reference = ?"],
+            extraValues: [params.provider, params.providerReference],
+          })
+        : {
+            where: "provider = ? AND provider_reference = ?",
+            values: [params.provider, params.providerReference],
+          };
+
+      const row = await db
+        .prepare(`SELECT * FROM payment_transfers WHERE ${scope.where}`)
+        .bind(...scope.values)
+        .first<Record<string, unknown>>();
+
+      return row ? mapTransferRow(row) : null;
+    },
+
+    async listTransfersBySignatures(params) {
+      assertScope(params);
+      if (params.signatures.length === 0) {
+        return [];
+      }
+
+      const scope = buildTransferScopeWhere({
+        organizationId: params.organizationId,
+        projectId: params.projectId,
+        includeAllOrganizationProjects: canAccessAllOrganizationProjects,
+        tableAlias: "pt",
+        extraClauses: [`pt.signature IN (${buildInClause(params.signatures.length)})`],
+        extraValues: params.signatures,
+      });
+
+      const rows = await db
+        .prepare(
+          `SELECT pt.*, c.display_name AS counterparty_display_name
+           FROM payment_transfers pt
+           LEFT JOIN counterparties c
+             ON c.id = pt.counterparty_id
+            AND c.organization_id = pt.organization_id
+            AND c.project_id IS NOT DISTINCT FROM pt.project_id
+           WHERE ${scope.where}`
+        )
+        .bind(...scope.values)
+        .all<Record<string, unknown>>();
+
+      return rows.results.map(mapTransferRow);
+    },
+
+    async listTransfers(params: ListTransfersInput): Promise<ListTransfersResult> {
+      assertScope(params);
+      const { whereClause, values } = buildTransferListWhere(params);
+      const paginationValues = [...values, params.limit, params.offset];
+      const sort = {
+        amount: { column: "NULLIF(pt.amount, '')::numeric", nulls: " NULLS LAST" },
+        createdAt: { column: "pt.created_at", nulls: "" },
+        status: { column: "pt.status", nulls: "" },
+        updatedAt: { column: "pt.updated_at", nulls: "" },
+      }[params.sortBy ?? "createdAt"] ?? { column: "pt.created_at", nulls: "" };
+      const sortDirection = params.sortDirection === "asc" ? "ASC" : "DESC";
+
+      const [rows, countRow] = await Promise.all([
+        db
+          .prepare(
+            `SELECT pt.*, c.display_name AS counterparty_display_name
+             FROM payment_transfers pt
+             LEFT JOIN counterparties c
+               ON c.id = pt.counterparty_id
+              AND c.organization_id = pt.organization_id
+              AND c.project_id IS NOT DISTINCT FROM pt.project_id
+             WHERE ${whereClause}
+             ORDER BY ${sort.column} ${sortDirection}${sort.nulls}, pt.created_at DESC, pt.id DESC
+             LIMIT ?
+             OFFSET ?`
+          )
+          .bind(...paginationValues)
+          .all<Record<string, unknown>>(),
+        db
+          .prepare(
+            `SELECT COUNT(*) AS count
+             FROM payment_transfers pt
+             WHERE ${whereClause}`
+          )
+          .bind(...values)
+          .first<{ count: number }>(),
+      ]);
+
+      return {
+        rows: rows.results.map(mapTransferRow),
+        total: countRow?.count ?? 0,
+      };
+    },
+
+    async listTransferAmounts(params) {
+      assertScope(params);
+      if (params.statuses.length === 0) {
+        return [];
+      }
+
+      const scope = buildTransferScopeWhere({
+        organizationId: params.organizationId,
+        projectId: params.projectId,
+        includeAllOrganizationProjects: canAccessAllOrganizationProjects,
+        extraClauses: [
+          "wallet_id = ?",
+          "token = ?",
+          "direction = ?",
+          `status IN (${buildInClause(params.statuses.length)})`,
+          "created_at >= ?",
+          "created_at < ?",
+        ],
+        extraValues: [
+          params.walletId,
+          params.token,
+          params.direction,
+          ...params.statuses,
+          params.createdAtFrom,
+          params.createdAtTo,
+        ],
+      });
+
+      const rows = await db
+        .prepare(`SELECT amount FROM payment_transfers WHERE ${scope.where}`)
+        .bind(...scope.values)
+        .all<{ amount: string }>();
+
+      return rows.results.map((row) => row.amount);
+    },
+
+    async listTransfersByStatus({
+      statuses,
+      types,
+      hasSignature,
+      createdBefore,
+      updatedBefore,
+      limit,
+      offset,
+    }: ListTransfersByStatusInput) {
+      if (tenantScope) {
+        throw new TenantScopeViolationError(
+          "PaymentsRepository.listTransfersByStatus is system-only"
+        );
+      }
+      if (statuses.length === 0) {
+        return [];
+      }
+
+      const clauses = [`status IN (${buildInClause(statuses.length)})`];
+      const values: unknown[] = [...statuses];
+
+      if (types?.length) {
+        clauses.push(`type IN (${buildInClause(types.length)})`);
+        values.push(...types);
+      }
+      if (hasSignature === true) {
+        clauses.push("signature IS NOT NULL");
+      } else if (hasSignature === false) {
+        clauses.push("signature IS NULL");
+      }
+      if (createdBefore) {
+        clauses.push("created_at < ?");
+        values.push(createdBefore);
+      }
+      if (updatedBefore) {
+        clauses.push("updated_at < ?");
+        values.push(updatedBefore);
+      }
+
+      const rows = await db
+        .prepare(
+          `SELECT *
+           FROM payment_transfers
+           WHERE ${clauses.join(" AND ")}
+           ORDER BY updated_at ASC
+           LIMIT ?
+           OFFSET ?`
+        )
+        .bind(...values, limit, offset ?? 0)
+        .all<Record<string, unknown>>();
+
+      return rows.results.map(mapTransferRow);
+    },
+
+    async getWalletPoliciesByCustodyWalletId(custodyWalletId) {
+      if (!(await ownsCustodyWallet(custodyWalletId, "read"))) {
+        return [];
+      }
+      return getWalletPoliciesInternal(db, custodyWalletId);
+    },
+
+    async upsertWalletPolicies(inputs: UpsertPaymentWalletPolicyInput[]) {
+      if (inputs.length === 0) {
+        return [];
+      }
+
+      for (const input of inputs) {
+        if (!(await ownsCustodyWallet(input.custodyWalletId, "write"))) {
+          throw new TenantScopeViolationError(
+            "PaymentsRepository.upsertWalletPolicies rejected a foreign custody wallet"
+          );
+        }
+        await db
+          .prepare(
+            `INSERT INTO payment_wallet_policies (
+               id,
+               custody_wallet_id,
+               policy_type,
+               policy,
+               created_at,
+               updated_at
+             ) VALUES (?, ?, ?, ?, ?, ?)
+             ON CONFLICT (custody_wallet_id, policy_type)
+             DO UPDATE SET
+               policy = EXCLUDED.policy,
+               updated_at = EXCLUDED.updated_at`
+          )
+          .bind(
+            input.id,
+            input.custodyWalletId,
+            input.policyType,
+            input.policy,
+            input.createdAt,
+            input.updatedAt
+          )
+          .run();
+      }
+
+      return getWalletPoliciesInternal(db, inputs[0].custodyWalletId);
+    },
+  };
+}

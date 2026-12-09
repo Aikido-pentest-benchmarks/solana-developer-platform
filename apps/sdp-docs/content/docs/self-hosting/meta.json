@@ -1,0 +1,13 @@
+{
+  "title": "Self-Hosting",
+  "pages": [
+    "index",
+    "quickstart",
+    "first-devnet-deployment",
+    "configurator",
+    "env-reference",
+    "upgrade-and-backup",
+    "troubleshooting",
+    "external-co-signers"
+  ]
+}

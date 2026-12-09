@@ -1,0 +1,13 @@
+{
+  "extends": "../../tsconfig.json",
+  "compilerOptions": {
+    "lib": ["ES2022", "DOM", "DOM.Iterable"],
+    "types": ["node", "vitest/globals"],
+    "paths": {
+      "@/*": ["../../apps/sdp-api/src/*"],
+      "@sdp/api/test-support": ["../../apps/sdp-api/src/test/integration-support.ts"],
+      "@sdp/types": ["../../packages/sdp-types/src/index.ts"]
+    }
+  },
+  "include": ["src/**/*.ts", "vitest.config.ts"]
+}

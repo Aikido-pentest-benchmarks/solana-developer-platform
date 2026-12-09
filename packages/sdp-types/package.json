@@ -1,0 +1,93 @@
+{
+  "name": "@sdp/types",
+  "version": "0.1.0",
+  "private": true,
+  "type": "module",
+  "exports": {
+    ".": {
+      "types": "./src/index.ts",
+      "import": "./src/index.ts",
+      "default": "./src/index.ts"
+    },
+    "./organizations": {
+      "types": "./src/organizations.ts",
+      "import": "./src/organizations.ts",
+      "default": "./src/organizations.ts"
+    },
+    "./counterparties": {
+      "types": "./src/counterparties.ts",
+      "import": "./src/counterparties.ts",
+      "default": "./src/counterparties.ts"
+    },
+    "./custody": {
+      "types": "./src/custody.ts",
+      "import": "./src/custody.ts",
+      "default": "./src/custody.ts"
+    },
+    "./api-keys": {
+      "types": "./src/api-keys.ts",
+      "import": "./src/api-keys.ts",
+      "default": "./src/api-keys.ts"
+    },
+    "./earn": {
+      "types": "./src/earn.ts",
+      "import": "./src/earn.ts",
+      "default": "./src/earn.ts"
+    },
+    "./payments": {
+      "types": "./src/payments.ts",
+      "import": "./src/payments.ts",
+      "default": "./src/payments.ts"
+    },
+    "./payment-rails": {
+      "types": "./src/payment-rails.ts",
+      "import": "./src/payment-rails.ts",
+      "default": "./src/payment-rails.ts"
+    },
+    "./private-channels": {
+      "types": "./src/private-channels.ts",
+      "import": "./src/private-channels.ts",
+      "default": "./src/private-channels.ts"
+    },
+    "./provider-access": {
+      "types": "./src/provider-access.ts",
+      "import": "./src/provider-access.ts",
+      "default": "./src/provider-access.ts"
+    },
+    "./ramp-requirements": {
+      "types": "./src/ramp-requirements.ts",
+      "import": "./src/ramp-requirements.ts",
+      "default": "./src/ramp-requirements.ts"
+    },
+    "./generated/ramp-support": {
+      "types": "./src/generated/ramp-support.generated.ts",
+      "import": "./src/generated/ramp-support.generated.ts",
+      "default": "./src/generated/ramp-support.generated.ts"
+    },
+    "./site": {
+      "types": "./src/site.ts",
+      "import": "./src/site.ts",
+      "default": "./src/site.ts"
+    },
+    "./permissions": {
+      "types": "./src/permissions.ts",
+      "import": "./src/permissions.ts",
+      "default": "./src/permissions.ts"
+    },
+    "./policy": {
+      "types": "./src/policy.ts",
+      "import": "./src/policy.ts",
+      "default": "./src/policy.ts"
+    }
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit",
+    "lint": "biome check src/"
+  },
+  "dependencies": {
+    "@solana/addresses": "catalog:"
+  },
+  "devDependencies": {
+    "typescript": "^6.0.3"
+  }
+}

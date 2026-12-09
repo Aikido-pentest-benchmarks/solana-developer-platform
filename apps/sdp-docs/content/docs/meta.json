@@ -1,0 +1,24 @@
+{
+  "title": "Solana Developer Platform Docs",
+  "pages": [
+    "home",
+    "introduction",
+    "guides",
+    "tokens",
+    "wallet-operations",
+    "payments",
+    "tutorials",
+    "self-hosting",
+    "reference",
+    "reference/api/index",
+    "reference/api/health",
+    "reference/api/api-keys",
+    "reference/api/wallets",
+    "reference/api/projects",
+    "reference/api/issuance",
+    "reference/api/payments",
+    "reference/api/policies",
+    "reference/api/compliance",
+    "reference/api/asset-profiles"
+  ]
+}
