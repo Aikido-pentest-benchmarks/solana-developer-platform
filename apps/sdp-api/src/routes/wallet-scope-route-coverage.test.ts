@@ -120,6 +120,22 @@ describe("wallet-scoped route coverage inventory", () => {
       "POST /tokens",
       "POST /tokens/:tokenId/allowlist",
       "POST /tokens/:tokenId/supply/refresh",
+      // Asset Profiles: holder enrollment and workflow rule/decision CRUD. None resolve a
+      // signing wallet in-request — approve/retry only flip an execution row and the cron
+      // engine signs later, using the token's own signing wallet.
+      "ALL /tokens/:tokenId/workflows",
+      "ALL /tokens/:tokenId/workflows/*",
+      "DELETE /tokens/:tokenId/workflows/:workflowId",
+      "GET /tokens/:tokenId/holders",
+      "GET /tokens/:tokenId/workflows",
+      "GET /tokens/:tokenId/workflows/catalog",
+      "GET /tokens/:tokenId/workflows/executions",
+      "PATCH /tokens/:tokenId/workflows/:workflowId",
+      "POST /tokens/:tokenId/holders",
+      "POST /tokens/:tokenId/workflows",
+      "POST /tokens/:tokenId/workflows/executions/:executionId/approve",
+      "POST /tokens/:tokenId/workflows/executions/:executionId/reject",
+      "POST /tokens/:tokenId/workflows/executions/:executionId/retry",
     ]);
 
     expect(allRoutes.filter((route) => !nonWalletScopedRoutes.has(route))).toEqual([

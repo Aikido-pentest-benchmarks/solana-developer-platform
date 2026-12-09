@@ -4,6 +4,7 @@ import {
   createAssetWorkflowsRepository,
   createWorkflowExecutionsRepository,
 } from "@/db/repositories";
+import { isAssetProfilesEnabled } from "@/lib/feature-flags";
 import type { Env } from "@/types/env";
 
 // A normalized domain event. Trigger *sources* (Mural webhook today, external API
@@ -70,8 +71,16 @@ const DEFAULT_MAX_ATTEMPTS = 5;
  * durable workflow_executions row per match. Idempotent via the (workflow_id,
  * idempotency_key) unique index, so re-delivered events are no-ops. Returns the count
  * of executions enqueued. Does NOT run actions — that's the cron engine's job.
+ *
+ * No-op when Asset Profiles is off: the cron drain is flag-gated, so enqueueing here would
+ * build a backlog that runs against weeks-old payloads the moment the flag flips back on.
+ * Gating the one entry point covers every emitter.
  */
 export async function dispatchWorkflowEvent(env: Env, event: WorkflowEvent): Promise<number> {
+  if (!isAssetProfilesEnabled(env)) {
+    return 0;
+  }
+
   const workflowsRepo = createAssetWorkflowsRepository(env);
   const executionsRepo = createWorkflowExecutionsRepository(env);
 

@@ -1,23 +1,19 @@
 import { assertValidAddress } from "@sdp/solana/address";
+import type { TokenAllowlistEntry } from "@sdp/types";
 import { getDb } from "@/db";
-import { AppError } from "@/lib/errors";
 import { createMosaicService } from "@/services/issuance/mosaic";
 import { createOrgSigner } from "@/services/solana";
 import { TokenService } from "@/services/token.service";
 import type { Env } from "@/types/env";
 
 /**
- * On-chain add for an allowlist row that was just inserted or reactivated,
- * with TOCTOU-safe rollback. Lifted out of the issuance route handler so both
- * the HTTP handler and the (context-less) workflow cron action share one
- * implementation — it takes `env` rather than a Hono `Context`.
+ * On-chain add for an allowlist row that is durably recorded as `pending`. Mirrors the
+ * issuance route handler (`routes/issuance/handlers/allowlist.ts`), but takes `env`
+ * rather than a Hono `Context` so the context-less workflow cron action can share it.
  *
- * If `addToList` errors, re-checks `isWalletOnList`. When membership is
- * confirmed, the DB row is kept and success bubbles up. Otherwise the rollback
- * path depends on `wasReactivated`:
- *  - `false` (freshly inserted): hard-delete the row (a tombstone would block
- *    the mint auto-add guard).
- *  - `true` (reactivated from `revoked`): re-revoke to restore prior history.
+ * A failed or timed-out submission can still land on-chain, so an ambiguous failure must
+ * never delete or revoke the DB record. The row stays `pending` and a retry reconciles
+ * it. Only confirmed on-chain membership promotes it to `active`.
  */
 export async function syncNewAllowlistEntryOnChain(opts: {
   env: Env;
@@ -26,10 +22,9 @@ export async function syncNewAllowlistEntryOnChain(opts: {
   signingWalletId: string | null | undefined;
   tokenService: TokenService;
   entryId: string;
-  wasReactivated: boolean;
   list: ReturnType<typeof assertValidAddress>;
   wallet: ReturnType<typeof assertValidAddress>;
-}): Promise<void> {
+}): Promise<TokenAllowlistEntry> {
   const signer = await createOrgSigner(
     opts.env,
     opts.organizationId,
@@ -41,28 +36,12 @@ export async function syncNewAllowlistEntryOnChain(opts: {
   try {
     await mosaic.addToList({ list: opts.list, wallet: opts.wallet });
   } catch (error) {
-    if (await mosaic.isWalletOnList(opts.list, opts.wallet)) {
-      return;
+    if (!(await mosaic.isWalletOnList(opts.list, opts.wallet))) {
+      throw error;
     }
-    try {
-      if (opts.wasReactivated) {
-        await opts.tokenService.revokeAllowlistEntry(opts.entryId);
-      } else {
-        await opts.tokenService.deleteAllowlistEntry(opts.entryId);
-      }
-    } catch (rollbackError) {
-      throw new AppError(
-        "INTERNAL_ERROR",
-        "Failed to roll back control-list entry after sync error",
-        {
-          originalError: error instanceof Error ? error.message : "Unknown add error",
-          restoreError:
-            rollbackError instanceof Error ? rollbackError.message : "Unknown rollback error",
-        }
-      );
-    }
-    throw error;
   }
+
+  return opts.tokenService.activateAllowlistEntry(opts.entryId);
 }
 
 export type AllowlistSyncStatus = "added" | "already_present" | "failed";
@@ -99,32 +78,58 @@ export async function addAndSyncAllowlistEntry(input: {
   }
 
   try {
-    const { entry, wasReactivated } = await tokenService.addAllowlistEntry({
+    const { entry } = await tokenService.addAllowlistEntry({
       tokenId: input.tokenId,
       address: input.walletAddress,
       addedBy: input.addedBy,
       label: input.label ?? undefined,
+      initialStatus: token.ablListAddress ? "pending" : "active",
     });
 
     if (token.ablListAddress) {
-      await syncNewAllowlistEntryOnChain({
+      const list = assertValidAddress(token.ablListAddress, "ablListAddress");
+      const wallet = assertValidAddress(input.walletAddress, "address");
+      const activated = await syncNewAllowlistEntryOnChain({
         env: input.env,
         organizationId: input.organizationId,
         projectId: input.projectId,
         signingWalletId: token.signingWalletId,
         tokenService,
         entryId: entry.id,
-        wasReactivated,
-        list: assertValidAddress(token.ablListAddress, "ablListAddress"),
-        wallet: assertValidAddress(input.walletAddress, "address"),
+        list,
+        wallet,
       });
+      return { status: "added", entryId: activated.id };
     }
 
     return { status: "added", entryId: entry.id };
   } catch (error) {
-    // Idempotent: an already-listed wallet is a converged success, not a failure.
+    // Idempotent: an already-listed wallet is a converged success, not a failure — but
+    // only once the chain agrees. A DB row alone (e.g. one written before the token had a
+    // control list) does not prove membership, so confirm and repair on-chain first.
     if (error instanceof Error && error.message === "ADDRESS_ALREADY_ALLOWLISTED") {
-      return { status: "already_present" };
+      try {
+        if (token.ablListAddress) {
+          const signer = await createOrgSigner(
+            input.env,
+            input.organizationId,
+            input.projectId,
+            token.signingWalletId ?? undefined
+          );
+          const mosaic = createMosaicService(input.env, signer, "sponsored");
+          const list = assertValidAddress(token.ablListAddress, "ablListAddress");
+          const wallet = assertValidAddress(input.walletAddress, "address");
+          if (!(await mosaic.isWalletOnList(list, wallet))) {
+            await mosaic.addToList({ list, wallet });
+          }
+        }
+        return { status: "already_present" };
+      } catch (syncError) {
+        return {
+          status: "failed",
+          error: syncError instanceof Error ? syncError.message : String(syncError),
+        };
+      }
     }
     return { status: "failed", error: error instanceof Error ? error.message : String(error) };
   }

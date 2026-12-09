@@ -1,6 +1,7 @@
 import type { AssetCategory, SelectedSetting, StoredAdvancedSettings } from "@sdp/types";
 import { getDb } from "@/db";
-import { createSystemAssetProfilesRepository } from "@/db/repositories";
+import { createAssetProfilesRepository } from "@/db/repositories";
+import { createTenantScope } from "@/lib/tenant-scope";
 import { TokenService } from "@/services/token.service";
 import type { Env } from "@/types/env";
 
@@ -27,8 +28,10 @@ export async function resolveAssetGateContext(
   if (!token) {
     return null;
   }
-  const profile =
-    await createSystemAssetProfilesRepository(env).getActiveAssetProfileByTokenId(params);
+  const profile = await createAssetProfilesRepository(
+    env,
+    createTenantScope({ organizationId: params.organizationId, projectId: params.projectId })
+  ).getActiveAssetProfileByTokenId(params);
   const stored = profile?.issuance_metadata?.settings as StoredAdvancedSettings | undefined;
   return {
     category: (profile?.asset_category ?? "generic") as AssetCategory,

@@ -55,23 +55,87 @@ function isPrivateIpv4(address: string): boolean {
   );
 }
 
+// Expand an IPv6 literal (any valid textual form, incl. `::` compression and an embedded
+// dotted quad) into its 16 bytes. Returns null when it isn't a well-formed address.
+function parseIpv6Bytes(address: string): number[] | null {
+  let value = address.toLowerCase().replace(/^\[|\]$/g, "");
+  const zone = value.indexOf("%");
+  if (zone !== -1) {
+    value = value.slice(0, zone);
+  }
+  // Trailing dotted quad (::ffff:10.0.0.1) → two hex groups.
+  const dotted = value.match(/^(.*:)(\d+)\.(\d+)\.(\d+)\.(\d+)$/);
+  if (dotted) {
+    const quad = [dotted[2], dotted[3], dotted[4], dotted[5]].map(Number);
+    if (quad.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+      return null;
+    }
+    const [q0, q1, q2, q3] = quad as [number, number, number, number];
+    value = `${dotted[1]}${((q0 << 8) | q1).toString(16)}:${((q2 << 8) | q3).toString(16)}`;
+  }
+  const halves = value.split("::");
+  if (halves.length > 2) {
+    return null;
+  }
+  const toGroups = (part: string): string[] => (part === "" ? [] : part.split(":"));
+  const head = toGroups(halves[0] ?? "");
+  const tail = halves.length === 2 ? toGroups(halves[1] ?? "") : [];
+  const missing = 8 - head.length - tail.length;
+  if (halves.length === 2 ? missing < 1 : missing !== 0) {
+    return null;
+  }
+  const groups = [...head, ...Array<string>(halves.length === 2 ? missing : 0).fill("0"), ...tail];
+  const bytes: number[] = [];
+  for (const group of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(group)) {
+      return null;
+    }
+    const n = Number.parseInt(group, 16);
+    bytes.push(n >> 8, n & 0xff);
+  }
+  return bytes.length === 16 ? bytes : null;
+}
+
 function isPrivateIpv6(address: string): boolean {
-  const value = address.toLowerCase().replace(/^\[|\]$/g, "");
-  // IPv4-mapped (::ffff:10.0.0.1) and IPv4-compatible forms tunnel a v4 address.
-  const mapped = value.match(/^::(?:ffff:)?(\d+\.\d+\.\d+\.\d+)$/);
-  if (mapped?.[1]) {
-    return isPrivateIpv4(mapped[1]);
+  const bytes = parseIpv6Bytes(address);
+  if (!bytes) {
+    // Not a parseable address: fail closed.
+    return true;
+  }
+  const v4 = (offset: number, xor = 0) =>
+    isPrivateIpv4(
+      bytes
+        .slice(offset, offset + 4)
+        .map((byte) => byte ^ xor)
+        .join(".")
+    );
+  const [b0, b1] = bytes as [number, number];
+  const first12Zero = bytes.slice(0, 12).every((byte) => byte === 0);
+  const mappedPrefix =
+    bytes.slice(0, 10).every((byte) => byte === 0) && bytes[10] === 0xff && bytes[11] === 0xff;
+
+  // Every form that tunnels an IPv4 address is judged by the address it embeds. WHATWG URL
+  // serializes `[::ffff:169.254.169.254]` as `[::ffff:a9fe:a9fe]`, so this works on bytes.
+  if (first12Zero) {
+    return v4(12); // ::/96 (also covers :: and ::1)
+  }
+  if (mappedPrefix) {
+    return v4(12); // ::ffff:0:0/96
+  }
+  if (b0 === 0x00 && b1 === 0x64 && bytes[2] === 0xff && bytes[3] === 0x9b) {
+    // 64:ff9b::/96 NAT64 embeds the v4 address; 64:ff9b:1::/48 is local-use space.
+    return bytes.slice(4, 12).every((byte) => byte === 0) ? v4(12) : true;
+  }
+  if (b0 === 0x20 && b1 === 0x02) {
+    return v4(2); // 6to4 2002::/16
+  }
+  if (b0 === 0x20 && b1 === 0x01 && bytes[2] === 0 && bytes[3] === 0) {
+    return v4(12, 0xff); // Teredo 2001::/32: client v4 is stored inverted
   }
   return (
-    value === "::" ||
-    value === "::1" ||
-    value.startsWith("fc") || // unique local fc00::/7
-    value.startsWith("fd") ||
-    value.startsWith("fe8") || // link-local fe80::/10
-    value.startsWith("fe9") ||
-    value.startsWith("fea") ||
-    value.startsWith("feb") ||
-    value.startsWith("ff") // multicast
+    (b0 & 0xfe) === 0xfc || // unique local fc00::/7
+    b0 === 0xfe || // link-local fe80::/10 and deprecated site-local fec0::/10
+    b0 === 0xff // multicast
   );
 }
 

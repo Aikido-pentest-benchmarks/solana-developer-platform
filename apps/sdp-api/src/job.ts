@@ -34,19 +34,39 @@ export async function runCronJob(): Promise<void> {
       : work();
 
   try {
+    // Each monitored unit runs independently: a persistent failure in one (a poison
+    // row, an RPC outage) must not starve the other. Failures are re-thrown at the end
+    // so the job still exits non-zero.
+    const failures: unknown[] = [];
+    const runIsolated = async (work: () => Promise<unknown>) => {
+      try {
+        await work();
+      } catch (error) {
+        failures.push(error);
+        getLogger().error({ error }, "Cron job unit failed");
+      }
+    };
+
     // Approved-wallet-operation replay rides the pending-transfers tick (same
     // cadence/monitor), matching the in-process cron runner.
-    await monitored(PENDING_TRANSFERS_MONITOR, PENDING_TRANSFERS_CRON, async () => {
-      await trackPendingTransfers(env);
-      await recoverApprovedWalletOperations(env);
-    });
+    await runIsolated(() =>
+      monitored(PENDING_TRANSFERS_MONITOR, PENDING_TRANSFERS_CRON, async () => {
+        await trackPendingTransfers(env);
+        await recoverApprovedWalletOperations(env);
+      })
+    );
     // The workflow engine has no other tick in the Cloud Run deployment shape (the
     // in-process cron scheduler is skipped under K_SERVICE) — without this, enqueued
     // executions would sit 'pending' forever in production.
     if (isAssetProfilesEnabled(env)) {
-      await monitored(WORKFLOW_EXECUTIONS_MONITOR, WORKFLOW_EXECUTIONS_CRON, () =>
-        runDueWorkflowExecutions(env)
+      await runIsolated(() =>
+        monitored(WORKFLOW_EXECUTIONS_MONITOR, WORKFLOW_EXECUTIONS_CRON, () =>
+          runDueWorkflowExecutions(env)
+        )
       );
+    }
+    if (failures.length > 0) {
+      throw failures[0];
     }
   } finally {
     await Promise.allSettled([closeAllRedisClients(), closeDatabasePools()]);

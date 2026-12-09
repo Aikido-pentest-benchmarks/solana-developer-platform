@@ -1914,7 +1914,7 @@ function HoldersList({
                 <Wallet className="size-[18px]" aria-hidden />
               </span>
               <div className="min-w-0">
-                <p className="truncate font-mono text-sm text-primary">{holder.wallet_address}</p>
+                <p className="truncate text-sm text-primary">{holder.wallet_address}</p>
                 <p className="text-xs text-secondary">
                   {formatRelativeTime(holder.created_at, locale)}
                 </p>
@@ -2007,7 +2007,7 @@ function ExecutionRow({
           {/* What this execution will actually do. Shown before the approve control so a
               held mint or seize is never authorized sight-unseen. */}
           {target ? (
-            <p className="mt-0.5 truncate font-mono text-xs text-primary" title={target}>
+            <p className="mt-0.5 truncate text-xs text-primary" title={target}>
               {target}
             </p>
           ) : null}
